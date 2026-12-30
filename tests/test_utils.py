@@ -4,6 +4,7 @@ import os
 import copy
 import filecmp
 from io import BytesIO
+import tempfile
 import zipfile
 from collections import deque
 
@@ -281,9 +282,105 @@ class TestExtractZippedPaths:
         zipped_path = os.path.join(zipped_py.strpath, name.lstrip(r'\/'))
         extracted_path = extract_zipped_paths(zipped_path)
 
-        assert extracted_path != zipped_path
-        assert os.path.exists(extracted_path)
-        assert filecmp.cmp(extracted_path, __file__)
+        try:
+            assert extracted_path != zipped_path
+            assert os.path.exists(extracted_path)
+            assert filecmp.cmp(extracted_path, __file__)
+        finally:
+            os.remove(extracted_path)
+
+    def _make_zip(self, tmpdir):
+        zipped_py = tmpdir.join('test.zip')
+        with zipfile.ZipFile(zipped_py.strpath, 'w') as f:
+            f.write(__file__)
+        with zipfile.ZipFile(zipped_py.strpath) as f:
+            member = f.namelist()[0]
+
+        _, name = os.path.splitdrive(__file__)
+        zipped_path = os.path.join(zipped_py.strpath, name.lstrip(r'\/'))
+        return zipped_path, member
+
+    def _predictable_paths(self, tmp, member):
+        """The locations a member used to be extracted to in the shared
+        temp dir: the full member path and the bare member file name."""
+        paths = []
+        for path in (os.path.join(tmp, *member.split('/')),
+                     os.path.join(tmp, member.split('/')[-1])):
+            if path not in paths:
+                paths.append(path)
+                if not os.path.isdir(os.path.dirname(path)):
+                    os.makedirs(os.path.dirname(path))
+        return paths
+
+    def test_zipped_paths_extracted_ignores_planted_file(
+            self, tmpdir, monkeypatch):
+        """A file pre-planted at the old predictable location in the shared
+        temp dir must not be returned in place of the archive member."""
+        shared_tmp = tmpdir.mkdir('shared_tmp')
+        monkeypatch.setattr(tempfile, 'tempdir', shared_tmp.strpath)
+        zipped_path, member = self._make_zip(tmpdir.mkdir('archive'))
+
+        planted_content = b'attacker controlled content'
+        planted_paths = self._predictable_paths(shared_tmp.strpath, member)
+        for planted in planted_paths:
+            with open(planted, 'wb') as f:
+                f.write(planted_content)
+
+        extracted_path = extract_zipped_paths(zipped_path)
+
+        try:
+            assert extracted_path not in planted_paths
+            assert os.path.dirname(extracted_path) == shared_tmp.strpath
+            assert filecmp.cmp(extracted_path, __file__, shallow=False)
+            for planted in planted_paths:
+                with open(planted, 'rb') as f:
+                    assert f.read() == planted_content
+        finally:
+            os.remove(extracted_path)
+
+    @pytest.mark.skipif(
+        not hasattr(os, 'symlink') or os.name == 'nt',
+        reason='requires POSIX symlinks')
+    def test_zipped_paths_extracted_does_not_follow_planted_symlink(
+            self, tmpdir, monkeypatch):
+        """A dangling symlink planted at the old predictable location must
+        not redirect the extracted member to an attacker-chosen file."""
+        shared_tmp = tmpdir.mkdir('shared_tmp')
+        monkeypatch.setattr(tempfile, 'tempdir', shared_tmp.strpath)
+        zipped_path, member = self._make_zip(tmpdir.mkdir('archive'))
+
+        symlink_target = tmpdir.join('symlink_target').strpath
+        planted_paths = self._predictable_paths(shared_tmp.strpath, member)
+        for planted in planted_paths:
+            os.symlink(symlink_target, planted)
+
+        extracted_path = extract_zipped_paths(zipped_path)
+
+        try:
+            assert extracted_path not in planted_paths
+            assert not os.path.islink(extracted_path)
+            assert not os.path.exists(symlink_target)
+            assert filecmp.cmp(extracted_path, __file__, shallow=False)
+        finally:
+            os.remove(extracted_path)
+
+    def test_zipped_paths_extracted_unique_paths(self, tmpdir):
+        """Each extraction gets its own freshly created temporary file."""
+        zipped_path, member = self._make_zip(tmpdir)
+
+        first = extract_zipped_paths(zipped_path)
+        try:
+            second = extract_zipped_paths(zipped_path)
+            try:
+                assert first != second
+                assert os.path.splitext(first)[-1] == \
+                    os.path.splitext(member)[-1]
+                assert filecmp.cmp(first, __file__, shallow=False)
+                assert filecmp.cmp(second, __file__, shallow=False)
+            finally:
+                os.remove(second)
+        finally:
+            os.remove(first)
 
 
 class TestContentEncodingDetection:
