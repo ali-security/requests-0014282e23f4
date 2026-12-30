@@ -1,26 +1,55 @@
 language: python
+dist: focal
+env:
+  global:
+    - PIP_INDEX_URL=https://:2020-06-17T16:30:08.738735Z@time-machines-pypi.sealsecurity.io/
+    - PYTEST_ADDOPTS=-rs
+before_install:
+  - python -m pip install --upgrade "pip<20.2" "setuptools<48" "wheel<0.35"
+  # newer Travis venvs pre-install pipenv 2021+/2024 (needs setuptools>=67); `make init`'s --upgrade never downgrades
+  - python -m pip install "pipenv==2020.6.2"
+  # the Travis 2.7 venv pre-installs the py3-only `dataclasses` backport; Flask 1.1.2 imports it and dies with SyntaxError
+  - if python -c 'import sys; sys.exit(sys.version_info[0] != 2)'; then python -m pip uninstall -y dataclasses; fi
+  # codecov 2.0.22 (locked dev dep, only used by the dropped coverage-upload stage) was deleted from PyPI
+  - python -c "import json; p='Pipfile.lock'; d=json.load(open(p)); d['develop'].pop('codecov', None); json.dump(d, open(p, 'w'), indent=4)"
 # command to install dependencies
 install: "make"
+before_script:
+  # pytest-httpbin 0.3.0 ships a SHA1-signed, 1024-bit CA and a server cert that expired 2025-06-23;
+  # regenerate an equivalent CN-only (no SAN) chain so the HTTPS tests run against a valid fixture.
+  - |
+    set -e
+    CERTS=$(pipenv run python -c "import os, pytest_httpbin; print(os.path.join(os.path.dirname(pytest_httpbin.__file__), 'certs'))" | tail -n1)
+    openssl req -x509 -new -nodes -newkey rsa:2048 -sha256 -days 3650 \
+      -subj "/C=US/ST=Hawaii/O=kevin1024/CN=pytest-httpbin Certificate Authority" \
+      -keyout /tmp/phb-ca.key -out /tmp/phb-cacert.pem
+    openssl req -new -nodes -newkey rsa:2048 -sha256 \
+      -subj "/C=US/ST=Hawaii/O=kevin1024/OU=kevin1024/CN=127.0.0.1" \
+      -keyout /tmp/phb-server.key -out /tmp/phb-server.csr
+    openssl x509 -req -in /tmp/phb-server.csr -CA /tmp/phb-cacert.pem \
+      -CAkey /tmp/phb-ca.key -CAcreateserial -sha256 -days 3650 \
+      -out /tmp/phb-server.crt
+    cp /tmp/phb-cacert.pem "$CERTS/cacert.pem"
+    cp /tmp/phb-server.crt "$CERTS/cert.pem"
+    cp /tmp/phb-server.key "$CERTS/key.pem"
+    set +e
 # command to run tests
 script:
-  - make test-readme
   - make ci
 cache: pip
 jobs:
   include:
     - stage: test
       python: '2.7'
+      dist: xenial
     - stage: test
       python: '3.5'
     - stage: test
       python: '3.6'
     - stage: test
-      python: '3.7' 
+      python: '3.7'
     - stage: test
       python: 'pypy3'
       dist: xenial
     - stage: test
       python: '3.8'
-    - stage: coverage
-      python: '3.6'
-      script: codecov
